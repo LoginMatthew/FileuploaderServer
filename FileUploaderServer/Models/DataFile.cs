@@ -1,22 +1,33 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
 
-namespace FileUploaderServer.Models
+namespace FileUploaderServer.Models;
+
+public sealed class DataFile
 {
-    public class DataFile
-    {
-        [Key]
-        public Guid id { get; set; }
+    [Column("id")]
+    public Guid Id { get; set; }
 
-        [Required]
-        public string? name { get; set; }
+    [Column("ownerId")]
+    public long? OwnerId { get; set; }
 
-        [Required]
-        public string? description { get; set; }
-        public string? filePath { get; set; }
-        public string? uploader { get; set; }
-        public DateTime? creationDate { get; set; }
-        public string? fileType { get; set; }
-        public bool isPrivate { get; set; }
+    [Column("name")]
+    public string Name { get; set; } = "";
 
-    }
+    [Column("description")]
+    public string Description { get; set; } = "";
+
+    [Column("filePath")]
+    public string? FilePath { get; set; }
+
+    [Column("uploader")]
+    public string? Uploader { get; set; }
+
+    [Column("creationDate")]
+    public DateTime? CreationDate { get; set; }
+
+    [Column("fileType")]
+    public string? FileType { get; set; }
+
+    [Column("isPrivate")]
+    public bool IsPrivate { get; set; }
 }

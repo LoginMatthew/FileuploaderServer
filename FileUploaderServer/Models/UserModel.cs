@@ -1,20 +1,20 @@
-﻿using System.ComponentModel.DataAnnotations;
-using System.ComponentModel.DataAnnotations.Schema;
+using System.ComponentModel.DataAnnotations;
 
-namespace FileUploaderServer.Models
+namespace FileUploaderServer.Models;
+
+public sealed class UserModel
 {
-    public class UserModel
-    {
-        [Key]
-        [DatabaseGenerated(DatabaseGeneratedOption.Identity)]
-        public long Id { get; set; }
-        [Required(ErrorMessage = "Email is required.")]
-        public string? UserName { get; set; }
-        [Required(ErrorMessage = "Password is required.")]
-        public string? Password { get; set; }
-        public string? RefreshToken { get; set; }
-        public string? Roles { get; set; }
-        public string Salt { get; set; }
-        public DateTime? RefreshTokenExpiryTime { get; set; }
-    }    
+    public long Id { get; set; }
+
+    [MaxLength(100)]
+    public string UserName { get; set; } = "";
+
+    public string Password { get; set; } = "";
+    public string? Roles { get; set; }
+    public string Salt { get; set; } = "";
+
+    [ConcurrencyCheck]
+    public string? RefreshToken { get; set; }
+
+    public DateTime? RefreshTokenExpiryTime { get; set; }
 }

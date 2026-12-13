@@ -1,110 +1,119 @@
-using FileUploaderServer;
+using System.Security.Claims;
+using System.Threading.RateLimiting;
+using FileUploaderServer.Configuration;
 using FileUploaderServer.Context;
 using FileUploaderServer.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
-using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.FileProviders;
-using Microsoft.IdentityModel.Tokens;
-using System.Text;
-
 
 var builder = WebApplication.CreateBuilder(args);
 
+var connectionString = AppDbContext.GetRequiredConnectionString(builder.Configuration);
 
-
-builder.WebHost.ConfigureKestrel(options => options.Listen(System.Net.IPAddress.Parse(GlobalValues.IPAddress), GlobalValues.portNumber));
-//builder.WebHost.ConfigureKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 5003));
-
-var connecttionString = builder.Configuration.GetConnectionString("DefaultConnection");
-builder.Services.AddDbContext<DataFileDbContext>(options =>
+var jwt = builder.Configuration.GetSection("Jwt").Get<JwtSettings>() ?? new JwtSettings();
+if (builder.Environment.IsDevelopment() && string.IsNullOrEmpty(jwt.SigningKey))
 {
-    options.UseMySQL(connecttionString);
-});
-builder.Services.AddDbContext<UserDbContext>(options =>
-{
-    options.UseMySQL(connecttionString);
-});
+    var generatedKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+    jwt = jwt with { SigningKey = Convert.ToBase64String(generatedKey) };
+}
 
+if (System.Text.Encoding.UTF8.GetByteCount(jwt.SigningKey ?? "") < 32)
+    throw new InvalidOperationException("Configure Jwt:SigningKey with at least 32 bytes.");
 
+builder.Services.AddDbContext<AppDbContext>(options => options.UseMySQL(connectionString));
+builder.Services.AddSingleton(jwt);
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<FileStorage>();
+builder.Services.AddControllers();
+builder.Services.AddProblemDetails();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-builder.Services.AddCors(options =>
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+if (allowedOrigins.Length > 0)
 {
-    options.AddPolicy("CorsPolicy",
-        builder => builder.AllowAnyOrigin()
-        .AllowAnyMethod()
-        .AllowAnyHeader());
-});
+    builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
+        .WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
+}
 
-builder.Services.Configure<FormOptions>(x =>
+builder.Services.AddRateLimiter(options =>
 {
-    x.ValueLengthLimit = int.MaxValue;
-    x.MultipartBoundaryLengthLimit = int.MaxValue;
-    x.MemoryBufferThreshold = int.MaxValue;
-});
-
-var jwtSettings = builder.Configuration.GetSection("JwtSettings");
-
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
-    {
-        options.TokenValidationParameters = new TokenValidationParameters
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("account", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions
         {
-            ValidateIssuer = true,
-            ValidateAudience = true,
-            ValidateLifetime = true,
-            ValidateIssuerSigningKey = true,
-            ValidIssuer = GlobalValues.httpAddress,
-            ValidAudience = GlobalValues.httpAddress,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(GlobalValues.secretKey))
-        };
-    });
+            PermitLimit = 20,
+            Window = TimeSpan.FromMinutes(1)
+        }));
+});
 
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
+{
+    options.MapInboundClaims = false;
+    options.TokenValidationParameters = TokenService.CreateValidationParameters(jwt);
+    options.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = async context =>
+        {
+            var principal = context.Principal!;
+            var id = principal.FindFirstValue("sub");
+            if (!long.TryParse(id, out var userId))
+            {
+                context.Fail("Invalid account.");
+                return;
+            }
 
-builder.Services.AddControllers();
+            var db = context.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
+            var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(
+                user => user.Id == userId, context.HttpContext.RequestAborted);
+            if (user is null || !context.HttpContext.RequestServices.GetRequiredService<TokenService>()
+                .IsAccessSessionActive(user, principal.FindFirstValue("sid")))
+            {
+                context.Fail("Invalid account.");
+                return;
+            }
 
-builder.Services.AddTransient<ITokenService, TokenService>();
+            context.Principal = new ClaimsPrincipal(new ClaimsIdentity(
+                TokenService.GetClaims(user), context.Scheme.Name, "name", "role"));
+        }
+    };
+});
+builder.Services.AddAuthorization();
 
 var app = builder.Build();
-
-// Configure the HTTP request pipeline.
+app.UseExceptionHandler();
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
-
 }
-app.UseHttpsRedirection();
-app.UseCors("CorsPolicy");
-
-
-app.UseStaticFiles();
-
-#region Checking whether the folder is exist or not
-if (!Directory.Exists("Resources"))
+else
 {
-    Directory.CreateDirectory("Resources");
+    app.UseHsts();
+    app.UseHttpsRedirection();
 }
 
-if (!Directory.Exists("Resources\\Files"))
-{
-    Directory.CreateDirectory("Resources\\Files");
-}
-#endregion
+app.UseRouting();
+if (allowedOrigins.Length > 0)
+    app.UseCors();
 
-app.UseStaticFiles(new StaticFileOptions
-{
-    FileProvider = new PhysicalFileProvider(Path.Combine(Directory.GetCurrentDirectory(), @"Resources")),
-    RequestPath = new PathString("/Resources")
-});
- 
-app.UseHttpsRedirection();
-
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
-
 app.MapControllers();
 
-app.Run();
+if (args.Contains("--initialize-database", StringComparer.Ordinal))
+{
+    await using var scope = app.Services.CreateAsyncScope();
+    var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    await db.Database.MigrateAsync();
+    await AdminSetup.CreateAsync(db, app.Configuration);
+    return;
+}
+
+await app.RunAsync();
+
+public partial class Program { }

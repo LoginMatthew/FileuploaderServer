@@ -1,202 +1,176 @@
-﻿using FileUploaderServer.Context;
+using System.Security.Claims;
+using FileUploaderServer.Context;
 using FileUploaderServer.Models;
+using FileUploaderServer.Services;
 using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Cors;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.StaticFiles;
-using Microsoft.Net.Http.Headers;
+using Microsoft.EntityFrameworkCore;
 
-namespace FileUploaderServer.Controllers
+namespace FileUploaderServer.Controllers;
+
+[ApiController]
+[Authorize]
+[Route("api/[controller]")]
+public sealed class FileController(AppDbContext db, FileStorage storage, TimeProvider clock) : ControllerBase
 {
-    [Route("api/[controller]")]
-    [ApiController]
-    public class FileController : ControllerBase
+    [HttpGet]
+    public async Task<ActionResult<PageResult<FileResponse>>> List([FromQuery] PageRequest page, CancellationToken cancellationToken)
     {
-        private readonly DataFileDbContext _context;
-        public FileController(DataFileDbContext context) => _context = context;
-
-        /// <summary>
-        /// Single file uploader (unlimited size)
-        /// </summary>
-        [Authorize]
-        [DisableRequestSizeLimit, RequestFormLimits(MultipartBodyLengthLimit = int.MaxValue, ValueLengthLimit = int.MaxValue)]
-        [HttpPost, Route("Singleupload"), Authorize]
-        [ProducesResponseType(StatusCodes.Status200OK)]
-        [ProducesResponseType(typeof(string), StatusCodes.Status400BadRequest)]
-        public async Task<IActionResult> Upload(string uploaderName, bool isPrivate)
+        var files = db.DataFiles.AsNoTracking();
+        if (!IsAdmin)
         {
-            try
-            {
-                var formCollection = await Request.ReadFormAsync();
-                var file = formCollection.Files.First();
-                var folderName = CheckAndCreateFolder(uploaderName, isPrivate);
-
-                var pathToSave = Path.Combine(Directory.GetCurrentDirectory(), folderName);//file will be stored here!
-                if (file.Length > 0)
-                {
-                    var fileName = ContentDispositionHeaderValue.Parse(file.ContentDisposition).FileName.ToString().Trim('"');
-                    var fullPath = Path.Combine(pathToSave, fileName);
-                    var dbPath = Path.Combine(folderName, fileName);
-                    using (var stream = new FileStream(fullPath, FileMode.Create))
-                    {
-                        file.CopyTo(stream);
-                    }
-
-                    return StatusCode(200, new { dbPath });
-                }
-                else
-                {
-                    return BadRequest();
-                }
-            }
-            catch (Exception ex)
-            {
-                return StatusCode(500, $"Internal server error: {ex}");
-            }
+            var accountId = CurrentUserId;
+            files = files.Where(file => !file.IsPrivate || file.OwnerId == accountId);
         }
 
-        /// <summary>
-        /// Multiple file uploader  (unlimited size)
-        /// </summary>
-        [HttpPost, Route("Multipleupload"), Authorize]
-        [DisableRequestSizeLimit, RequestFormLimits(MultipartBodyLengthLimit = int.MaxValue, ValueLengthLimit = int.MaxValue)]
-        [ProducesResponseType(StatusCodes.Status200OK)]
-        [ProducesResponseType(typeof(string), StatusCodes.Status400BadRequest)]
-        public async Task<IActionResult> MultipleUpload(string uploaderName, bool isPrivate)
+        if (!string.IsNullOrWhiteSpace(page.FilterNameSearch))
         {
-            string result = "";
-            try
-            {
-                var formCollection = await Request.ReadFormAsync();
-                List<IFormFile> files = formCollection.Files.ToList();
-
-                foreach (IFormFile item in files)
-                {
-                    var folderName = CheckAndCreateFolder(uploaderName, isPrivate);
-                    result = await SaveFile(item, folderName);
-
-                    DataFile newData = new DataFile();
-                    newData.name = item.FileName.ToString().Trim('"');
-                    newData.creationDate = DateTime.Now;
-                    newData.uploader = uploaderName;
-                    newData.isPrivate = isPrivate;
-                    newData.id = Guid.NewGuid();
-                    newData.fileType = item.ContentType.ToString();
-                    newData.description = item.ContentType.ToString();
-                                        
-                    var pathToSave = Path.Combine(Directory.GetCurrentDirectory(), folderName);
-                    var dbPath = Path.Combine(folderName, item.FileName.ToString().Trim('"'));
-                    newData.filePath = dbPath;
-
-                    _context.Add(newData);
-                    await _context.SaveChangesAsync();
-
-                    if (result == "")
-                    {
-                        return BadRequest();
-                    }                
-                }
-            }
-            catch (Exception ex)
-            {
-                return StatusCode(500, $"Internal server error: {ex}");
-            }
-
-            return result == null ? BadRequest() : Ok(new { });
+            var search = page.FilterNameSearch.Trim().ToLowerInvariant();
+            files = files.Where(file => file.Name.ToLower().Contains(search));
         }
 
-        [EnableCors("CorsPolicy")]
-        [HttpGet, Route("DownloadFile"), Authorize]
-        [DisableRequestSizeLimit, RequestFormLimits(MultipartBodyLengthLimit = int.MaxValue, ValueLengthLimit = int.MaxValue)]
-        public async Task<IActionResult> DownloadFile([FromQuery] string fileName, string uploaderName, bool isPrivate)
+        if (!string.IsNullOrWhiteSpace(page.SelectedType)
+            && !string.Equals(page.SelectedType, "all", StringComparison.OrdinalIgnoreCase))
         {
-            var folderName = Path.Combine(uploaderName, isPrivate ?  Path.Combine("Private", fileName)  : Path.Combine("Public", fileName));
-            var filePath = Path.Combine(Directory.GetCurrentDirectory(), "Resources\\Files", folderName);
-            var provider = new FileExtensionContentTypeProvider();
-
-            if (!provider.TryGetContentType(filePath, out var contentType))
-            {
-                contentType = "applicaiton/octet-stream";
-            }
-
-            var bytes = await System.IO.File.ReadAllBytesAsync(filePath);
-            var result = File(bytes, contentType, Path.GetFileName(filePath));
-            return result;
+            var type = page.SelectedType.Trim().ToLowerInvariant();
+            files = files.Where(file => file.FileType != null && file.FileType.ToLower().Contains(type));
         }
 
-        [HttpDelete, Route("DeleteFile"), Authorize]
-        [EnableCors("CorsPolicy")]
-        public async Task<IActionResult> DeleteFile(string filePath)
+        var ordered = page.IsDescendingOrder ? files.OrderByDescending(file => file.Name) : files.OrderBy(file => file.Name);
+        var count = await files.CountAsync(cancellationToken);
+        var items = await ordered.ThenBy(file => file.Id).Skip(page.Page * page.PageSize)
+            .Take(page.PageSize).ToListAsync(cancellationToken);
+        return new PageResult<FileResponse>(
+            new PageSummary(count, (int)Math.Ceiling((double)count / page.PageSize), page.Page),
+            items.Select(ToResponse).ToArray());
+    }
+
+    [Authorize(Roles = AccountRoles.Uploaders)]
+    [HttpPost]
+    [UploadRequestLimit]
+    [RequestSizeLimit(FileStorage.MaxRequestBytes)]
+    [RequestFormLimits(MultipartBodyLengthLimit = FileStorage.MaxRequestBytes, ValueLengthLimit = 8192)]
+    public async Task<ActionResult<IReadOnlyList<FileResponse>>> Upload(
+        [FromForm] FileUploadRequest request, CancellationToken cancellationToken)
+    {
+        if (request.Files.Count == 0 || request.Files.Any(file => file.Length == 0))
+            return Problem("Choose at least one file. Empty files cannot be uploaded.", statusCode: 400);
+
+        if (request.Files.Count > FileStorage.MaxFileCount || request.Files.Any(file => file.Length > FileStorage.MaxFileBytes)
+            || request.Files.Sum(file => file.Length) > FileStorage.MaxBatchBytes)
+            return Problem("Maximum 10 files, 25 MiB per file and 100 MiB per upload.", statusCode: 413);
+
+        if (request.Files.Count > 1 && (request.Name is not null || request.Description is not null))
+            return Problem("A custom name and description apply to a single file.", statusCode: 400);
+
+        var accountId = CurrentUserId;
+        var uploaded = new List<DataFile>(request.Files.Count);
+        try
         {
-            try
+            foreach (var file in request.Files)
             {
-                if(!System.IO.File.Exists(filePath))
+                var id = Guid.NewGuid();
+                var originalName = FileStorage.GetFileName(file.FileName);
+                var fileType = storage.GetContentType(originalName);
+                var storageName = await storage.SaveAsync(id, file, cancellationToken);
+                uploaded.Add(new DataFile
                 {
-                    return NotFound(new
-                    {
-                        StatusCode = 404,
-                        Message = "File Not Exist on the server"
-                    });
-                }
-
-                System.IO.File.Delete(filePath);
-
-                return Ok(new
-                {
-                    StatusCode = 200,
-                    Message = "Deleted Data"
+                    Id = id,
+                    OwnerId = accountId,
+                    Uploader = User.Identity!.Name,
+                    Name = string.IsNullOrWhiteSpace(request.Name) ? originalName : request.Name.Trim(),
+                    Description = request.Description?.Trim() ?? "",
+                    FilePath = storageName,
+                    FileType = fileType,
+                    IsPrivate = request.IsPrivate,
+                    CreationDate = clock.GetUtcNow().UtcDateTime
                 });
             }
-            catch (Exception)
-            {
-                return NotFound(new
-                {
-                    StatusCode = 404,
-                    Message = "Something went wrong on the server!!"
-                });
 
-                throw;
-            }
+            db.DataFiles.AddRange(uploaded);
+            await db.SaveChangesAsync(cancellationToken);
+        }
+        catch
+        {
+            foreach (var file in uploaded)
+                storage.DeleteSavedFile(file.FilePath!);
+
+            throw;
         }
 
-        /// <summary>
-        /// Store the given file
-        /// </summary>
-        private async Task<string> SaveFile(IFormFile file, string folderName)
-        {
-            var pathToSave = Path.Combine(Directory.GetCurrentDirectory(), folderName);//file will be stored here!
-            if (file.Length > 0)
-            {
-                var fileName = ContentDispositionHeaderValue.Parse(file.ContentDisposition).FileName.ToString().Trim('"');
-                var fullPath = Path.Combine(pathToSave, fileName);
-                string dbPath = Path.Combine(folderName, fileName);
+        return StatusCode(StatusCodes.Status201Created, uploaded.Select(ToResponse).ToArray());
+    }
 
-                using (var stream = new FileStream(fullPath, FileMode.Create))
-                {
-                    file.CopyTo(stream);
-                }
-                return dbPath;
-            }
-            else
-            {
-                return "";
-            }
+    [HttpGet("{id:guid}/content")]
+    public async Task<IActionResult> Content(Guid id, [FromQuery] bool preview, CancellationToken cancellationToken)
+    {
+        var file = await db.DataFiles.AsNoTracking().SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
+        if (file is null || (file.IsPrivate && !CanManage(file)) || storage.ResolvePath(file) is not { } path)
+            return NotFound();
+
+        var type = storage.GetStoredContentType(file);
+        if (preview && type == "application/octet-stream")
+            return StatusCode(StatusCodes.Status415UnsupportedMediaType);
+
+        Response.Headers.CacheControl = "private, no-store";
+        Response.Headers.XContentTypeOptions = "nosniff";
+        Response.Headers.ContentSecurityPolicy = "sandbox";
+        try
+        {
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                81920, FileOptions.Asynchronous);
+            return File(stream, type, preview ? null : storage.GetDownloadName(file), enableRangeProcessing: true);
         }
-
-        /// <summary>
-        /// Check 'Private' and 'Public' folders and create if not exist the wanted one.
-        /// </summary>
-        private string CheckAndCreateFolder(string uploaderName, bool isPrivate)
+        catch (FileNotFoundException)
         {
-            var folderUserName = Path.Combine("Files", isPrivate ? Path.Combine(uploaderName, "Private") : Path.Combine(uploaderName, "Public"));
-            var folderName = Path.Combine("Resources", folderUserName);
-
-            if (!Directory.Exists(folderName))
-            {
-                Directory.CreateDirectory(folderName);
-            }
-
-            return folderName;
+            return NotFound();
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return NotFound();
         }
     }
+
+    [Authorize(Roles = AccountRoles.Uploaders)]
+    [HttpPut("{id:guid}")]
+    public async Task<IActionResult> Update(Guid id, UpdateFileRequest request, CancellationToken cancellationToken)
+    {
+        var file = await db.DataFiles.FindAsync([id], cancellationToken);
+        if (file is null || !CanManage(file))
+            return NotFound();
+
+        file.Name = request.Name.Trim();
+        file.Description = request.Description?.Trim() ?? "";
+        file.IsPrivate = request.IsPrivate;
+        await db.SaveChangesAsync(cancellationToken);
+        return NoContent();
+    }
+
+    [Authorize(Roles = AccountRoles.Uploaders)]
+    [HttpDelete("{id:guid}")]
+    public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
+    {
+        var file = await db.DataFiles.FindAsync([id], cancellationToken);
+        if (file is null || !CanManage(file))
+            return NotFound();
+
+        // Legacy uploads can contain several records for the same physical file.
+        var hasOtherReference = await db.DataFiles.AnyAsync(
+            item => item.Id != id && item.FilePath == file.FilePath, cancellationToken);
+        db.DataFiles.Remove(file);
+        await db.SaveChangesAsync(cancellationToken);
+
+        if (!hasOtherReference)
+            storage.Delete(file);
+
+        return NoContent();
+    }
+
+    private bool IsAdmin => User.IsInRole(AccountRoles.Administrator);
+    private long CurrentUserId => long.Parse(User.FindFirstValue("sub")!, System.Globalization.CultureInfo.InvariantCulture);
+    private bool CanManage(DataFile file) => IsAdmin || file.OwnerId == CurrentUserId;
+
+    private FileResponse ToResponse(DataFile file) => new(file.Id, file.Name, file.Description, file.Uploader,
+        file.CreationDate, storage.GetStoredContentType(file), file.IsPrivate, storage.GetDownloadName(file),
+        IsAdmin || (User.IsInRole(AccountRoles.User) && file.OwnerId == CurrentUserId));
 }
