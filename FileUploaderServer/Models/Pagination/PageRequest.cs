@@ -2,7 +2,7 @@ using System.ComponentModel.DataAnnotations;
 
 namespace FileUploaderServer.Models;
 
-public sealed class PageRequest
+public class PageRequest
 {
     [Range(0, 1000000)]
     public int Page { get; init; }
@@ -16,5 +16,9 @@ public sealed class PageRequest
     [StringLength(150)]
     public string? FilterNameSearch { get; init; }
 
-    public bool IsDescendingOrder { get; init; }
+    [StringLength(30)]
+    public string? SortBy { get; init; }
+
+    public bool? IsDescendingOrder { get; init; }
+    public bool DeletedOnly { get; init; }
 }

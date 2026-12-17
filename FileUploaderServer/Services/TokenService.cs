@@ -33,6 +33,7 @@ public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider
     {
         var expiry = timeProvider.GetUtcNow().Add(SessionLifetime);
         var sessionId = Base64UrlEncoder.Encode(RandomNumberGenerator.GetBytes(16));
+
         return IssueSession(user, expiry, sessionId);
     }
 
@@ -65,6 +66,7 @@ public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider
             return false;
 
         var separator = cookie.IndexOf('.');
+
         if (separator < 1 || cookie.Length - separator - 1 != 43 || !long.TryParse(cookie[..separator], out userId))
             return false;
 
@@ -103,6 +105,7 @@ public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider
 
         var response = new SessionResponse(new JwtSecurityTokenHandler().WriteToken(jwt), accessExpiry,
             user.Id, user.UserName, AccountRoles.Normalize(user.Roles));
+
         return new IssuedSession(response, token, sessionExpiry);
     }
 

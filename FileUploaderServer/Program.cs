@@ -6,8 +6,13 @@ using FileUploaderServer.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.EventLog;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Local Windows accounts may lack permission to write to the system Event Log.
+if (OperatingSystem.IsWindows())
+    builder.Logging.AddFilter<EventLogLoggerProvider>(_ => false);
 
 var connectionString = AppDbContext.GetRequiredConnectionString(builder.Configuration);
 
@@ -26,8 +31,11 @@ builder.Services.AddSingleton(jwt);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenService>();
 builder.Services.AddSingleton<FileStorage>();
+builder.Services.AddScoped<AuditLog>();
+builder.Services.AddScoped<UploadPolicy>();
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
@@ -60,6 +68,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         {
             var principal = context.Principal!;
             var id = principal.FindFirstValue("sub");
+
             if (!long.TryParse(id, out var userId))
             {
                 context.Fail("Invalid account.");
@@ -69,7 +78,8 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
             var db = context.HttpContext.RequestServices.GetRequiredService<AppDbContext>();
             var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(
                 user => user.Id == userId, context.HttpContext.RequestAborted);
-            if (user is null || !context.HttpContext.RequestServices.GetRequiredService<TokenService>()
+
+            if (user is null || !user.IsApproved || !context.HttpContext.RequestServices.GetRequiredService<TokenService>()
                 .IsAccessSessionActive(user, principal.FindFirstValue("sid")))
             {
                 context.Fail("Invalid account.");

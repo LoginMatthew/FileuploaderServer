@@ -11,38 +11,28 @@ namespace FileUploaderServer.Controllers;
 [ApiController]
 [Authorize]
 [Route("api/[controller]")]
-public sealed class FileController(AppDbContext db, FileStorage storage, TimeProvider clock) : ControllerBase
+public sealed class FileController(AppDbContext db, FileStorage storage, TimeProvider clock, AuditLog audit, UploadPolicy policy) : ControllerBase
 {
     [HttpGet]
-    public async Task<ActionResult<PageResult<FileResponse>>> List([FromQuery] PageRequest page, CancellationToken cancellationToken)
+    public async Task<ActionResult<PageResult<FileResponse>>> List([FromQuery] PageRequest pageRequest, CancellationToken cancellationToken)
     {
-        var files = db.DataFiles.AsNoTracking();
+        if (pageRequest.DeletedOnly && !IsAdmin)
+            return Forbid();
+
+        var files = pageRequest.DeletedOnly
+            ? db.DataFiles.IgnoreQueryFilters().AsNoTracking().Where(file => file.DeletedAt != null)
+            : db.DataFiles.AsNoTracking();
+
         if (!IsAdmin)
         {
             var accountId = CurrentUserId;
             files = files.Where(file => !file.IsPrivate || file.OwnerId == accountId);
         }
 
-        if (!string.IsNullOrWhiteSpace(page.FilterNameSearch))
-        {
-            var search = page.FilterNameSearch.Trim().ToLowerInvariant();
-            files = files.Where(file => file.Name.ToLower().Contains(search));
-        }
+        files = FileListQuery.Filter(files, pageRequest);
+        var ordered = FileListQuery.Sort(files, pageRequest);
 
-        if (!string.IsNullOrWhiteSpace(page.SelectedType)
-            && !string.Equals(page.SelectedType, "all", StringComparison.OrdinalIgnoreCase))
-        {
-            var type = page.SelectedType.Trim().ToLowerInvariant();
-            files = files.Where(file => file.FileType != null && file.FileType.ToLower().Contains(type));
-        }
-
-        var ordered = page.IsDescendingOrder ? files.OrderByDescending(file => file.Name) : files.OrderBy(file => file.Name);
-        var count = await files.CountAsync(cancellationToken);
-        var items = await ordered.ThenBy(file => file.Id).Skip(page.Page * page.PageSize)
-            .Take(page.PageSize).ToListAsync(cancellationToken);
-        return new PageResult<FileResponse>(
-            new PageSummary(count, (int)Math.Ceiling((double)count / page.PageSize), page.Page),
-            items.Select(ToResponse).ToArray());
+        return await PageQueries.ReadAsync(files, ordered, pageRequest, ToResponse, cancellationToken);
     }
 
     [Authorize(Roles = AccountRoles.Uploaders)]
@@ -54,17 +44,23 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
         [FromForm] FileUploadRequest request, CancellationToken cancellationToken)
     {
         if (request.Files.Count == 0 || request.Files.Any(file => file.Length == 0))
-            return Problem("Choose at least one file. Empty files cannot be uploaded.", statusCode: 400);
+            return ApiProblem.Create(400, "errorEmptyUpload", "Choose at least one non-empty file.");
 
         if (request.Files.Count > FileStorage.MaxFileCount || request.Files.Any(file => file.Length > FileStorage.MaxFileBytes)
             || request.Files.Sum(file => file.Length) > FileStorage.MaxBatchBytes)
-            return Problem("Maximum 10 files, 25 MiB per file and 100 MiB per upload.", statusCode: 413);
+            return ApiProblem.Create(413, "errorUploadLimits", "Maximum 10 files, 25 MiB per file and 100 MiB per upload.");
 
         if (request.Files.Count > 1 && (request.Name is not null || request.Description is not null))
-            return Problem("A custom name and description apply to a single file.", statusCode: 400);
+            return ApiProblem.Create(400, "errorBatchMetadata", "A custom name and description apply to a single file.");
 
         var accountId = CurrentUserId;
+        await using var transaction = await policy.BeginUploadAsync(accountId, cancellationToken);
+
+        if (await policy.ValidateAsync(accountId, request.Files, cancellationToken) is { } rejection)
+            return ApiProblem.Create(rejection.Status, rejection.Code, rejection.Message);
+
         var uploaded = new List<DataFile>(request.Files.Count);
+
         try
         {
             foreach (var file in request.Files)
@@ -88,7 +84,9 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
             }
 
             db.DataFiles.AddRange(uploaded);
+            audit.Add(User, AuditLog.Upload, uploaded.Count == 1 ? uploaded[0].Id.ToString() : null, uploaded.Count);
             await db.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
         }
         catch
         {
@@ -105,21 +103,39 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
     public async Task<IActionResult> Content(Guid id, [FromQuery] bool preview, CancellationToken cancellationToken)
     {
         var file = await db.DataFiles.AsNoTracking().SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
+
         if (file is null || (file.IsPrivate && !CanManage(file)) || storage.ResolvePath(file) is not { } path)
             return NotFound();
 
         var type = storage.GetStoredContentType(file);
+
         if (preview && type == "application/octet-stream")
-            return StatusCode(StatusCodes.Status415UnsupportedMediaType);
+            return ApiProblem.Create(415, "errorPreviewType", "Preview is unavailable for this file type.");
 
         Response.Headers.CacheControl = "private, no-store";
         Response.Headers.XContentTypeOptions = "nosniff";
         Response.Headers.ContentSecurityPolicy = "sandbox";
+
         try
         {
             var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
                 81920, FileOptions.Asynchronous);
-            return File(stream, type, preview ? null : storage.GetDownloadName(file), enableRangeProcessing: true);
+
+            try
+            {
+                if (!preview)
+                {
+                    audit.Add(User, "file.download", id.ToString());
+                    await db.SaveChangesAsync(cancellationToken);
+                }
+
+                return File(stream, type, preview ? null : storage.GetDownloadName(file), enableRangeProcessing: true);
+            }
+            catch
+            {
+                await stream.DisposeAsync();
+                throw;
+            }
         }
         catch (FileNotFoundException)
         {
@@ -136,13 +152,17 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
     public async Task<IActionResult> Update(Guid id, UpdateFileRequest request, CancellationToken cancellationToken)
     {
         var file = await db.DataFiles.FindAsync([id], cancellationToken);
+
         if (file is null || !CanManage(file))
             return NotFound();
 
         file.Name = request.Name.Trim();
         file.Description = request.Description?.Trim() ?? "";
         file.IsPrivate = request.IsPrivate;
+        file.UpdatedAt = clock.GetUtcNow().UtcDateTime;
+        audit.Add(User, "file.updated", id.ToString());
         await db.SaveChangesAsync(cancellationToken);
+
         return NoContent();
     }
 
@@ -151,17 +171,34 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
     public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
     {
         var file = await db.DataFiles.FindAsync([id], cancellationToken);
+
         if (file is null || !CanManage(file))
             return NotFound();
 
-        // Legacy uploads can contain several records for the same physical file.
-        var hasOtherReference = await db.DataFiles.AnyAsync(
-            item => item.Id != id && item.FilePath == file.FilePath, cancellationToken);
-        db.DataFiles.Remove(file);
+        file.DeletedAt = file.UpdatedAt = clock.GetUtcNow().UtcDateTime;
+        audit.Add(User, "file.deleted", id.ToString());
         await db.SaveChangesAsync(cancellationToken);
 
-        if (!hasOtherReference)
-            storage.Delete(file);
+        return NoContent();
+    }
+
+    [Authorize(Roles = AccountRoles.Administrator)]
+    [HttpPost("{id:guid}/restore")]
+    public async Task<IActionResult> Restore(Guid id, CancellationToken cancellationToken)
+    {
+        var file = await db.DataFiles.IgnoreQueryFilters()
+            .SingleOrDefaultAsync(item => item.Id == id && item.DeletedAt != null, cancellationToken);
+
+        if (file is null)
+            return NotFound();
+
+        if (storage.ResolvePath(file) is null)
+            return ApiProblem.Create(409, "errorFileMissing", "The stored file is missing and cannot be restored.");
+
+        file.DeletedAt = null;
+        file.UpdatedAt = clock.GetUtcNow().UtcDateTime;
+        audit.Add(User, "file.restored", id.ToString());
+        await db.SaveChangesAsync(cancellationToken);
 
         return NoContent();
     }
@@ -172,5 +209,6 @@ public sealed class FileController(AppDbContext db, FileStorage storage, TimePro
 
     private FileResponse ToResponse(DataFile file) => new(file.Id, file.Name, file.Description, file.Uploader,
         file.CreationDate, storage.GetStoredContentType(file), file.IsPrivate, storage.GetDownloadName(file),
-        IsAdmin || (User.IsInRole(AccountRoles.User) && file.OwnerId == CurrentUserId));
+        file.DeletedAt is null && (IsAdmin || (User.IsInRole(AccountRoles.User) && file.OwnerId == CurrentUserId)),
+        file.UpdatedAt, file.DeletedAt);
 }

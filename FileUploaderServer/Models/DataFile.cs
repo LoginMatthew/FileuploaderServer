@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace FileUploaderServer.Models;
@@ -24,6 +25,11 @@ public sealed class DataFile
 
     [Column("creationDate")]
     public DateTime? CreationDate { get; set; }
+
+    public DateTime? UpdatedAt { get; set; }
+
+    [ConcurrencyCheck]
+    public DateTime? DeletedAt { get; set; }
 
     [Column("fileType")]
     public string? FileType { get; set; }

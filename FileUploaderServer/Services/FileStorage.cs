@@ -5,8 +5,8 @@ namespace FileUploaderServer.Services;
 
 public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration configuration, ILogger<FileStorage> logger)
 {
-    public const long MaxFileBytes = 25L * 1024 * 1024;
-    public const long MaxBatchBytes = 100L * 1024 * 1024;
+    public const long MaxFileBytes = UploadSizeLimits.HardMaxFileMiB * UploadSizeLimits.BytesPerMiB;
+    public const long MaxBatchBytes = UploadSizeLimits.HardMaxBatchMiB * UploadSizeLimits.BytesPerMiB;
     public const long MaxRequestBytes = MaxBatchBytes + 1024 * 1024;
     public const int MaxFileCount = 10;
 
@@ -25,12 +25,14 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
     public static string GetFileName(string clientName)
     {
         var name = Path.GetFileName(clientName.Replace('\\', '/'));
+
         return name.Length > 255 ? name[..255] : name;
     }
 
     public static string GetExtension(string fileName)
     {
         var extension = Path.GetExtension(fileName);
+
         return extension.Length is >= 2 and <= 12 && extension[1..].All(char.IsAsciiLetterOrDigit)
             ? extension.ToLowerInvariant()
             : "";
@@ -51,6 +53,7 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
         var path = Path.Combine(root, storageName);
 
         var created = false;
+
         try
         {
             await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write,
@@ -75,6 +78,7 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
             return null;
 
         var parts = file.FilePath.Replace('\\', '/').Split('/');
+
         if (parts.Length == 1 && string.Equals(parts[0], file.Id.ToString("N") + GetExtension(parts[0]),
                 StringComparison.OrdinalIgnoreCase))
             return GetSafePath(parts);
@@ -92,10 +96,12 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
     public string GetDownloadName(DataFile file)
     {
         var name = GetFileName(file.Name);
+
         if (string.IsNullOrWhiteSpace(name))
             name = file.Id.ToString("N");
 
         var extension = GetExtension(file.FilePath ?? "");
+
         return extension.Length > 0 && !name.EndsWith(extension, StringComparison.OrdinalIgnoreCase)
             ? name + extension
             : name;
@@ -106,15 +112,10 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
 
     public void DeleteSavedFile(string storageName) => DeletePath(Path.Combine(root, storageName));
 
-    public void Delete(DataFile file)
-    {
-        if (ResolvePath(file) is { } path)
-            DeletePath(path);
-    }
-
     private string? GetSafePath(string[] parts)
     {
         var path = root;
+
         foreach (var part in parts)
         {
             if (part.Length == 0 || part is "." or ".." || part.EndsWith(' ') || part.EndsWith('.')
@@ -122,6 +123,7 @@ public sealed class FileStorage(IWebHostEnvironment environment, IConfiguration 
                 return null;
 
             path = Path.Combine(path, part);
+
             try
             {
                 if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
