@@ -1,3 +1,9 @@
+using FileUploaderServer.Application.Contracts;
+using FileUploaderServer.Application.Persistence;
+using FileUploaderServer.Application.Services;
+using FileUploaderServer.Infrastructure.Persistence;
+using FileUploaderServer.Infrastructure.MySql;
+using FileUploaderServer.Infrastructure.SqlServer;
 using System.Security.Claims;
 using System.Threading.RateLimiting;
 using FileUploaderServer.Configuration;
@@ -11,12 +17,14 @@ using Microsoft.Extensions.Logging.EventLog;
 var builder = WebApplication.CreateBuilder(args);
 
 // Local Windows accounts may lack permission to write to the system Event Log.
+
 if (OperatingSystem.IsWindows())
     builder.Logging.AddFilter<EventLogLoggerProvider>(_ => false);
 
 var connectionString = AppDbContext.GetRequiredConnectionString(builder.Configuration);
 
 var jwt = builder.Configuration.GetSection("Jwt").Get<JwtSettings>() ?? new JwtSettings();
+
 if (builder.Environment.IsDevelopment() && string.IsNullOrEmpty(jwt.SigningKey))
 {
     var generatedKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
@@ -26,13 +34,38 @@ if (builder.Environment.IsDevelopment() && string.IsNullOrEmpty(jwt.SigningKey))
 if (System.Text.Encoding.UTF8.GetByteCount(jwt.SigningKey ?? "") < 32)
     throw new InvalidOperationException("Configure Jwt:SigningKey with at least 32 bytes.");
 
-builder.Services.AddDbContext<AppDbContext>(options => options.UseMySQL(connectionString));
+var providerName = builder.Configuration["Database:Provider"]?.Trim().ToLowerInvariant() ?? "mysql";
+switch (providerName)
+{
+    case "mysql":
+        builder.Services.AddMySqlPersistence(connectionString);
+        break;
+    case "sqlserver":
+        builder.Services.AddSqlServerPersistence(connectionString);
+        break;
+    default:
+        throw new InvalidOperationException("Database:Provider must be mysql or sqlserver.");
+}
 builder.Services.AddSingleton(jwt);
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<TokenService>();
+builder.Services.AddSingleton<ITokenService>(provider => provider.GetRequiredService<TokenService>());
+builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IFileRepository, FileRepository>();
+builder.Services.AddScoped<ISystemSettingsRepository, SystemSettingsRepository>();
+builder.Services.AddScoped<IAuditRepository, AuditRepository>();
+builder.Services.AddScoped<IUnitOfWork, UnitOfWork>();
+builder.Services.AddScoped<AccountService>();
+builder.Services.AddScoped<SessionService>();
 builder.Services.AddSingleton<FileStorage>();
 builder.Services.AddScoped<AuditLog>();
-builder.Services.AddScoped<UploadPolicy>();
+builder.Services.AddScoped<FileUploaderServer.Application.Services.UploadPolicy>();
+builder.Services.AddScoped<AuditWriter>();
+builder.Services.AddScoped<ActorAuthorization>();
+builder.Services.AddScoped<FileService>();
+builder.Services.AddScoped<SystemService>();
+builder.Services.AddScoped<MigrationOwnership>();
+builder.Services.AddSingleton<IFileStorage>(provider => provider.GetRequiredService<FileStorage>());
 builder.Services.AddControllers();
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
@@ -40,6 +73,7 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+
 if (allowedOrigins.Length > 0)
 {
     builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy
@@ -72,6 +106,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
             if (!long.TryParse(id, out var userId))
             {
                 context.Fail("Invalid account.");
+
                 return;
             }
 
@@ -83,11 +118,12 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
                 .IsAccessSessionActive(user, principal.FindFirstValue("sid")))
             {
                 context.Fail("Invalid account.");
+
                 return;
             }
 
             context.Principal = new ClaimsPrincipal(new ClaimsIdentity(
-                TokenService.GetClaims(user), context.Scheme.Name, "name", "role"));
+                TokenService.GetClaims(user).Append(new Claim("sid", principal.FindFirstValue("sid")!)), context.Scheme.Name, "name", "role"));
         }
     };
 });
@@ -95,6 +131,7 @@ builder.Services.AddAuthorization();
 
 var app = builder.Build();
 app.UseExceptionHandler();
+
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -107,6 +144,7 @@ else
 }
 
 app.UseRouting();
+
 if (allowedOrigins.Length > 0)
     app.UseCors();
 
@@ -119,8 +157,10 @@ if (args.Contains("--initialize-database", StringComparer.Ordinal))
 {
     await using var scope = app.Services.CreateAsyncScope();
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+    await scope.ServiceProvider.GetRequiredService<MigrationOwnership>().RequireEfOwnershipAsync(CancellationToken.None);
     await db.Database.MigrateAsync();
     await AdminSetup.CreateAsync(db, app.Configuration);
+
     return;
 }
 

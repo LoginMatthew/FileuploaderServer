@@ -1,3 +1,4 @@
+using FileUploaderServer.Application.Contracts;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -8,7 +9,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace FileUploaderServer.Services;
 
-public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider)
+public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider) : ITokenService
 {
     public const string SessionCookieName = "fileuploader_session";
     private static readonly TimeSpan AccessLifetime = TimeSpan.FromMinutes(10);
@@ -62,6 +63,7 @@ public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider
     {
         userId = 0;
         token = "";
+
         if (!request.Cookies.TryGetValue(SessionCookieName, out var cookie))
             return false;
 
@@ -71,6 +73,7 @@ public sealed class TokenService(JwtSettings settings, TimeProvider timeProvider
             return false;
 
         token = cookie[(separator + 1)..];
+
         return userId > 0;
     }
 

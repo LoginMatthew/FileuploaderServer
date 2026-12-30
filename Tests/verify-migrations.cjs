@@ -30,7 +30,7 @@ const salt = randomBytes(64);
 const hash = pbkdf2Sync(legacyPassword, salt, 350000, 64, 'sha512').toString('hex');
 
 function sql(query, database) {
-  const args = ['--protocol=TCP', '--host=127.0.0.1', '--port=' + dbPort, '--user=' + dbUser,
+  const args = ['--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--port=' + dbPort, '--user=' + dbUser,
     '--skip-ssl', '--batch', '--skip-column-names'];
   if (database) args.push('--database=' + database);
   const result = spawnSync(client, args, {
@@ -161,6 +161,13 @@ async function verify() {
     console.log('The user directory reports an actionable migration error on an outdated schema.');
 
     seedLegacy(upgrade.FileStorage__RootPath);
+    // The synthetic tables match the first EF migration. Check that the
+    // ownership guard refuses them before adding the test history record.
+    assert.throws(() => initialize(upgrade), /independently managed schema/);
+    sql(`CREATE TABLE __EFMigrationsHistory (
+      MigrationId VARCHAR(150) PRIMARY KEY, ProductVersion VARCHAR(32) NOT NULL
+    );
+    INSERT INTO __EFMigrationsHistory VALUES ('20261130000100_Baseline', '8.0.34');`, legacy);
     initialize(upgrade);
     initialize(upgrade);
     assert.equal(sql(settingsQuery, legacy), '1\t\t\t0\t0');

@@ -10,6 +10,7 @@ internal static class ApiProblem
         problem.Extensions["code"] = code;
         var result = new ObjectResult(problem) { StatusCode = status };
         result.ContentTypes.Add("application/problem+json");
+
         return result;
     }
 }

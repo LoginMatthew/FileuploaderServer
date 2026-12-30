@@ -1,6 +1,32 @@
 {
   "$schema": "https://json.schemastore.org/launchsettings.json",
   "profiles": {
+    "MySQL": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": true,
+      "launchUrl": "swagger",
+      "applicationUrl": "http://localhost:5003",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "DOTNET_ENVIRONMENT": "Development",
+        "Database__Provider": "mysql"
+      }
+    },
+    "MSSQL (SQLEXPRESS)": {
+      "commandName": "Project",
+      "dotnetRunMessages": true,
+      "launchBrowser": true,
+      "launchUrl": "swagger",
+      "applicationUrl": "http://localhost:5003",
+      "environmentVariables": {
+        "ASPNETCORE_ENVIRONMENT": "Development",
+        "DOTNET_ENVIRONMENT": "Development",
+        "Database__Provider": "sqlserver",
+        "ConnectionStrings__DefaultConnection": "Server=.\\SQLEXPRESS;Database=fileuploader_demo_sqlserver;Integrated Security=True;Encrypt=True;TrustServerCertificate=True;",
+        "FileStorage__RootPath": "../../FileuploaderServerPython/Resources/SqlServerDemo/Files"
+      }
+    },
     "FileUploaderServer": {
       "commandName": "Project",
       "dotnetRunMessages": true,
